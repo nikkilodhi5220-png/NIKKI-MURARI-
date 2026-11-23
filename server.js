@@ -4,6 +4,7 @@ import nodemailer from 'nodemailer';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -17,6 +18,12 @@ const globalSession = { stopRequested: false };
 const poolMap = new Map();
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const randomInt = (min, max) =>
+  Math.floor(Math.random() * (max - min + 1)) + min;
+
+const generateUniqueRef = () =>
+  crypto.randomBytes(3).toString('hex').toUpperCase();
 
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
@@ -38,12 +45,13 @@ function closeAllPools() {
 }
 
 function getNativeTransporter(email, appPassword) {
-  const cleanEmail = email.toLowerCase().trim();
-  const cleanPass = appPassword.replace(/\s+/g, '').trim();
-  const senderDomain = cleanEmail.includes('@') ? cleanEmail.split('@')[1] : 'gmail.com';
+  const cleanEmail = String(email || '').toLowerCase().trim();
+  const cleanPass = String(appPassword || '').replace(/\s+/g, '').trim();
+  const senderDomain = cleanEmail.includes('@')
+    ? cleanEmail.split('@')[1]
+    : 'gmail.com';
   const key = `native_${cleanEmail}_${cleanPass}`;
 
-  // Close old pool if switching to a different Gmail account
   for (const [existingKey, existingTransporter] of poolMap.entries()) {
     if (existingKey !== key) {
       try {
@@ -63,17 +71,17 @@ function getNativeTransporter(email, appPassword) {
       name: senderDomain,
       auth: {
         user: cleanEmail,
-        pass: cleanPass
+        pass: cleanPass,
       },
       pool: true,
-      maxConnections: 3,
-      maxMessages: 100,
+      maxConnections: 2,
+      maxMessages: 80,
       socketTimeout: 30000,
       connectionTimeout: 30000,
       tls: {
         rejectUnauthorized: true,
-        minVersion: 'TLSv1.2'
-      }
+        minVersion: 'TLSv1.2',
+      },
     });
     poolMap.set(key, transporter);
   }
@@ -82,15 +90,23 @@ function getNativeTransporter(email, appPassword) {
 }
 
 /* ==========================================================================
-   2. RECIPIENT DATA & SPINTAX ENGINE
+   2. RECIPIENT DATA, VARIATION & SPINTAX ENGINE
    ========================================================================== */
+function isValidEmailAddress(email) {
+  return /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
+    String(email || '').trim()
+  );
+}
+
 function parseRecipientData(input) {
   let email = '';
   let rawName = '';
 
   if (typeof input === 'object' && input !== null) {
-    email = (input.email || input.recipient || '').trim();
-    rawName = (input.name || input.fullName || input.first_name || '').trim();
+    email = String(input.email || input.recipient || '').trim();
+    rawName = String(
+      input.name || input.fullName || input.first_name || ''
+    ).trim();
   } else if (typeof input === 'string') {
     const str = input.trim();
     const angleMatch = str.match(/^(?:"?([^"]*)"?\s)?<([^>]+)>$/);
@@ -101,58 +117,68 @@ function parseRecipientData(input) {
       const parts = str.split(',');
       if (parts[0].includes('@')) {
         email = parts[0].trim();
-        rawName = parts[1].trim();
+        rawName = (parts[1] || '').trim();
       } else {
-        rawName = parts[0].trim();
-        email = parts[1].trim();
+        rawName = (parts[0] || '').trim();
+        email = (parts[1] || '').trim();
       }
     } else {
       email = str;
     }
   }
 
+  email = email.toLowerCase().trim();
+  if (!isValidEmailAddress(email)) {
+    return null;
+  }
+
   if (!rawName && email.includes('@')) {
     const prefix = email.split('@')[0];
-    rawName = prefix.replace(/[0-9_.-]/g, ' ').trim();
+    rawName = prefix.replace(/[0-9_.-]+/g, ' ').trim();
   }
 
   const formattedName = rawName
-    ? rawName.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ')
+    ? rawName
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+        .join(' ')
     : '';
 
   const firstName = formattedName ? formattedName.split(' ')[0] : '';
   const domain = email.includes('@') ? email.split('@')[1] : '';
 
   return {
-    email: email.toLowerCase(),
+    email,
     name: formattedName,
-    firstName: firstName,
-    domain: domain
+    firstName,
+    domain,
   };
 }
 
 function parseSpintax(text) {
   if (!text) return '';
   let spun = String(text);
-  const regex = /\{([^{}]+)\}/s;
+  const regex = /\{([^{}]+)\}/;
   let iterations = 0;
 
-  while (regex.test(spun) && iterations < 25) {
+  while (regex.test(spun) && iterations < 50) {
     spun = spun.replace(regex, (_, choices) => {
-      if (!choices.includes('|')) return choices;
+      if (!choices.includes('|')) return choices.trim();
       const options = choices.split('|');
-      const pick = options[Math.floor(Math.random() * options.length)];
-      return pick ? pick.trim() : '';
+      const pick = options[randomInt(0, options.length - 1)];
+      return pick !== undefined ? pick.trim() : '';
     });
     iterations++;
   }
-  return spun.replace(/[\{\}]/g, '').trim();
+
+  return spun.replace(/[{}]/g, '').replace(/[ \t]{2,}/g, ' ').trim();
 }
 
 function shuffleArray(array) {
   const arr = [...array];
   for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = randomInt(0, i);
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
@@ -160,18 +186,19 @@ function shuffleArray(array) {
 
 function extractTemplateDeck(rawTemplate) {
   if (!rawTemplate) return [''];
-  const isHtml = /<[a-z][\s\S]*>/i.test(rawTemplate);
   const cleanRaw = String(rawTemplate).trim();
+  const isHtml = /<[a-z][\s\S]*>/i.test(cleanRaw);
 
   if (!isHtml) {
     const lines = cleanRaw
       .split(/\r?\n/)
-      .map(l => l.trim())
-      .filter(l => l.length > 15);
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
 
     const looksLikeVariationList =
       lines.length >= 2 &&
-      lines.filter(l => /^(hi|hello|hey|your|good\s)/i.test(l)).length >= Math.ceil(lines.length * 0.6);
+      lines.filter((l) => /^(hi|hello|hey|your|good|quick|just|checking|saw)\b/i.test(l))
+        .length >= Math.ceil(lines.length * 0.5);
 
     if (looksLikeVariationList) {
       return shuffleArray(lines);
@@ -181,28 +208,39 @@ function extractTemplateDeck(rawTemplate) {
   return [cleanRaw];
 }
 
-function personalizeContent(template, recipient) {
+function personalizeContent(template, recipient, uniqueTag = '') {
   if (!template) return '';
   let content = parseSpintax(template);
 
   const displayName = recipient.name || recipient.firstName || 'there';
   const displayFirstName = recipient.firstName || displayName;
 
-  content = content.replace(/{Name}/gi, displayName);
-  content = content.replace(/{FirstName}/gi, displayFirstName);
-  content = content.replace(/{First_Name}/gi, displayFirstName);
-  content = content.replace(/{Email}/gi, recipient.email);
-  content = content.replace(/{Domain}/gi, recipient.domain);
+  content = content
+    .replace(/\{Name\}|\{\{name\}\}/gi, displayName)
+    .replace(/\{FirstName\}|\{\{first_name\}\}|\{\{firstname\}\}/gi, displayFirstName)
+    .replace(/\{First_Name\}/gi, displayFirstName)
+    .replace(/\{Email\}|\{\{email\}\}/gi, recipient.email)
+    .replace(/\{Domain\}|\{\{domain\}\}/gi, recipient.domain)
+    .replace(/\{Ref\}|\{\{ref_code\}\}/gi, uniqueTag);
 
   return content.trim();
 }
 
+function buildUniqueBody(personalizedBody, isHtml, uniqueTag) {
+  if (isHtml) {
+    return `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${personalizedBody}<div style="display:none;font-size:1px;color:#ffffff;line-height:1px;max-height:0px;max-width:0px;opacity:0;overflow:hidden;">${uniqueTag}-${Date.now()}</div></div>`;
+  }
+
+  const cleanText = personalizedBody.trim();
+  return `${cleanText}\n\nRef #${uniqueTag}`;
+}
+
 function stripHtmlTags(htmlString) {
-  return htmlString
+  return String(htmlString || '')
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p>/gi, '\n\n')
-    .replace(/<\/div>/gi, '\n')
+    .replace(/<\/p\s*>/gi, '\n\n')
+    .replace(/<\/div\s*>/gi, '\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
@@ -212,11 +250,20 @@ function stripHtmlTags(htmlString) {
     .trim();
 }
 
+function safeSseWrite(res, payload) {
+  if (res.writableEnded || res.closed) return;
+  try {
+    res.write(payload);
+  } catch (e) {
+    // Ignore write error if client disconnected
+  }
+}
+
 /* ==========================================================================
    3. API ROUTES
    ========================================================================== */
 app.post('/api/auth', (req, res) => {
-  const { password } = req.body;
+  const { password } = req.body || {};
   if (password === SITE_PASSWORD || password === 'Y##') {
     return res.json({ success: true, message: 'Authorized' });
   }
@@ -224,13 +271,13 @@ app.post('/api/auth', (req, res) => {
 });
 
 app.post('/api/verify', async (req, res) => {
-  const { email, appPassword } = req.body;
+  const { email, appPassword } = req.body || {};
 
   if (!email || !appPassword) {
     return res.status(400).json({ success: false, message: 'Credentials required' });
   }
 
-  const cleanPass = appPassword.replace(/\s+/g, '').trim();
+  const cleanPass = String(appPassword).replace(/\s+/g, '').trim();
   if (cleanPass.length !== 16) {
     return res.status(400).json({ success: false, message: 'App Password must be 16 characters' });
   }
@@ -242,13 +289,13 @@ app.post('/api/verify', async (req, res) => {
   } catch (error) {
     return res.status(401).json({
       success: false,
-      message: error.message || 'SMTP Auth Failed. Check 16-char App Password.'
+      message: error.message || 'SMTP Auth Failed. Check 16-char App Password.',
     });
   }
 });
 
 /* ==========================================================================
-   4. STREAMING ROUTE (SAFE BATCH SIZE = 2 FOR INBOX LANDING)
+   4. STREAMING ROUTE (MANAGED SPEED + UNIQUE TEMPLATE PER EMAIL)
    ========================================================================== */
 app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -256,99 +303,164 @@ app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
 
-  const { email, appPassword, senderName, subject, messageBody, recipients } = req.body;
+  const { email, appPassword, senderName, subject, messageBody, recipients } =
+    req.body || {};
 
   if (!email || !appPassword || !Array.isArray(recipients) || recipients.length === 0) {
-    res.write(`data: ${JSON.stringify({ success: false, error: 'Invalid Request Data' })}\n\n`);
-    res.end();
-    return;
+    safeSseWrite(
+      res,
+      `data: ${JSON.stringify({ success: false, error: 'Invalid Request Data' })}\n\n`
+    );
+    safeSseWrite(res, 'data: [DONE]\n\n');
+    return res.end();
   }
 
-  const cleanEmail = email.toLowerCase().trim();
-  const cleanSenderName = (senderName || '').replace(/["\r\n]/g, '').trim();
+  const cleanEmail = String(email).toLowerCase().trim();
+  const cleanSenderName = String(senderName || '').replace(/["\r\n]/g, '').trim();
+  const senderDomain = cleanEmail.includes('@') ? cleanEmail.split('@')[1] : 'gmail.com';
   globalSession.stopRequested = false;
 
   const keepAlivePing = setInterval(() => {
-    try {
-      res.write(': keep-alive\n\n');
-    } catch (e) {
-      // Ignored
-    }
+    safeSseWrite(res, ': keep-alive\n\n');
   }, 3000);
 
-  const defaultSubject = '{Quick question|Site Overview|Quick note}';
-  const defaultBody = `Your site looks great, but a small issue is keeping it from showing in the top results. Can I send a screenshot?`;
+  const defaultSubject = '{Quick question|Site overview|Quick note|Checking in}';
+  const defaultBody =
+    '{Hi|Hello|Hey} {FirstName}, {I took a quick look at|I noticed something on} {Domain} {and wanted to share a quick note|that may be worth a quick check}.';
 
-  const finalSubjectTemplate = (subject && subject.trim()) ? subject : defaultSubject;
-  const rawBodyTemplate = (messageBody && messageBody.trim()) ? messageBody : defaultBody;
+  const finalSubjectTemplate =
+    subject && String(subject).trim() ? String(subject).trim() : defaultSubject;
+  const rawBodyTemplate =
+    messageBody && String(messageBody).trim()
+      ? String(messageBody).trim()
+      : defaultBody;
 
   let templateDeck = extractTemplateDeck(rawBodyTemplate);
   let deckIndex = 0;
+  let lastUsedTemplate = '';
 
   const transporter = getNativeTransporter(email, appPassword);
-  const BATCH_SIZE = 2; // Safe batch size for Gmail Port 465
+  const BATCH_SIZE = 2;
 
-  for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-    if (globalSession.stopRequested) {
-      res.write(`data: ${JSON.stringify({ success: false, error: 'Stopped by User' })}\n\n`);
-      break;
-    }
-
-    const blitzBatch = recipients.slice(i, i + BATCH_SIZE);
-
-    const blitzTasks = blitzBatch.map(async (rawRecipient, idx) => {
-      if (globalSession.stopRequested) return;
-
-      const recipient = parseRecipientData(rawRecipient);
-      if (!recipient.email) return;
-
-      if (deckIndex >= templateDeck.length) {
-        templateDeck = shuffleArray(templateDeck);
-        deckIndex = 0;
+  try {
+    for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+      if (globalSession.stopRequested || res.closed) {
+        safeSseWrite(
+          res,
+          `data: ${JSON.stringify({ success: false, error: 'Stopped by User' })}\n\n`
+        );
+        break;
       }
-      const selectedBodyLine = templateDeck[deckIndex++];
 
-      try {
-        if (idx > 0) {
-          await delay(idx * 300);
+      const blitzBatch = recipients.slice(i, i + BATCH_SIZE);
+
+      const blitzTasks = blitzBatch.map(async (rawRecipient, idx) => {
+        if (globalSession.stopRequested || res.closed) return;
+
+        const recipient = parseRecipientData(rawRecipient);
+        if (!recipient) {
+          safeSseWrite(
+            res,
+            `data: ${JSON.stringify({
+              success: false,
+              recipient: String(rawRecipient || ''),
+              error: 'Invalid email address',
+            })}\n\n`
+          );
+          return;
         }
 
-        const personalizedSubject = personalizeContent(finalSubjectTemplate, recipient);
-        const personalizedBody = personalizeContent(selectedBodyLine, recipient);
-        const isHtml = /<[a-z][\s\S]*>/i.test(personalizedBody);
+        if (deckIndex >= templateDeck.length) {
+          templateDeck = shuffleArray(templateDeck);
+          deckIndex = 0;
+        }
 
-        const mailOptions = {
-          from: cleanSenderName ? `"${cleanSenderName}" <${cleanEmail}>` : cleanEmail,
-          to: recipient.name ? `"${recipient.name}" <${recipient.email}>` : recipient.email,
-          replyTo: cleanEmail,
-          subject: personalizedSubject,
-          textEncoding: 'quoted-printable',
-          text: isHtml ? stripHtmlTags(personalizedBody) : personalizedBody,
-          html: isHtml ? `<div dir="ltr">${personalizedBody}</div>` : `<div dir="ltr">${personalizedBody.replace(/\n/g, '<br>')}</div>`
-        };
+        let selectedTemplate = templateDeck[deckIndex++];
+        if (templateDeck.length > 1 && selectedTemplate === lastUsedTemplate) {
+          selectedTemplate = templateDeck[deckIndex % templateDeck.length];
+        }
+        lastUsedTemplate = selectedTemplate;
 
-        await transporter.sendMail(mailOptions);
+        const uniqueTag = generateUniqueRef();
 
-        const successData = { success: true, recipient: recipient.email, name: recipient.name };
-        res.write(`data: ${JSON.stringify(successData)}\n\n`);
+        try {
+          if (idx > 0) {
+            await delay(idx * 350);
+          }
 
-      } catch (err) {
-        const failData = { success: false, recipient: recipient.email, error: err.message };
-        res.write(`data: ${JSON.stringify(failData)}\n\n`);
+          const personalizedSubject = personalizeContent(
+            finalSubjectTemplate,
+            recipient,
+            uniqueTag
+          );
+          const personalizedBody = personalizeContent(
+            selectedTemplate,
+            recipient,
+            uniqueTag
+          );
+          const isHtml = /<[a-z][\s\S]*>/i.test(personalizedBody);
+          const finalBody = buildUniqueBody(personalizedBody, isHtml, uniqueTag);
+          const plainBody = isHtml ? stripHtmlTags(finalBody) : finalBody;
+
+          const mailOptions = {
+            from: cleanSenderName
+              ? `"${cleanSenderName}" <${cleanEmail}>`
+              : cleanEmail,
+            to: recipient.name
+              ? `"${recipient.name}" <${recipient.email}>`
+              : recipient.email,
+            replyTo: cleanEmail,
+            subject: personalizedSubject,
+            textEncoding: 'quoted-printable',
+            text: plainBody,
+            html: isHtml
+              ? finalBody
+              : `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${finalBody.replace(/\n/g, '<br>')}</div>`,
+            headers: {
+              'Message-ID': `<${Date.now()}.${uniqueTag}.${randomInt(1000, 9999)}@${senderDomain}>`,
+              'Precedence': 'bulk',
+              'List-Unsubscribe': `<mailto:${cleanEmail}?subject=unsubscribe>`,
+            },
+          };
+
+          await transporter.sendMail(mailOptions);
+
+          safeSseWrite(
+            res,
+            `data: ${JSON.stringify({
+              success: true,
+              recipient: recipient.email,
+              name: recipient.name,
+              ref: uniqueTag,
+            })}\n\n`
+          );
+        } catch (err) {
+          safeSseWrite(
+            res,
+            `data: ${JSON.stringify({
+              success: false,
+              recipient: recipient.email,
+              error: err.message || 'SMTP send failed',
+            })}\n\n`
+          );
+        }
+      });
+
+      await Promise.allSettled(blitzTasks);
+
+      if (i + BATCH_SIZE < recipients.length && !globalSession.stopRequested && !res.closed) {
+        const managedDelay = randomInt(1800, 3200);
+        await delay(managedDelay);
       }
-    });
-
-    await Promise.allSettled(blitzTasks);
-
-    if (i + BATCH_SIZE < recipients.length && !globalSession.stopRequested) {
-      await delay(2000); // 2-second safe delay between batches
+    }
+  } finally {
+    clearInterval(keepAlivePing);
+    closeAllPools();
+    safeSseWrite(res, 'data: [DONE]\n\n');
+    if (!res.writableEnded) {
+      res.end();
     }
   }
-
-  closeAllPools();
-  clearInterval(keepAlivePing);
-  res.write('data: [DONE]\n\n');
-  res.end();
 });
 
 app.post('/api/stop', (req, res) => {
@@ -357,8 +469,8 @@ app.post('/api/stop', (req, res) => {
   res.json({ success: true, message: 'Stopped by User' });
 });
 
-// Fallback to index.html for Vercel SPA routing
-app.get('*', (req, res) => {
+// Safe fallback for SPA / Vercel routing
+app.use((req, res) => {
   const filePath = path.join(__dirname, 'public', 'index.html');
   if (fs.existsSync(filePath)) {
     return res.sendFile(filePath);
