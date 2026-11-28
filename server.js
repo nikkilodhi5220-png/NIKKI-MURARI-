@@ -50,50 +50,7 @@ function getNativeTransporter(email, appPassword) {
   const senderDomain = cleanEmail.includes('@')
     ? cleanEmail.split('@')[1]
     : 'gmail.com';
-  const key = `native_${cleanEmail}_${cleanPass}`;
-
-  for (const [existingKey, existingTransporter] of poolMap.entries()) {
-    if (existingKey !== key) {
-      try {
-        existingTransporter.close();
-      } catch {
-        // Ignore
-      }
-      poolMap.delete(existingKey);
-    }
-  }
-
-  if (!poolMap.has(key)) {
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 465,
-      secure: true,
-      name: senderDomain,
-      auth: {
-        user: cleanEmail,
-        pass: cleanPass,
-      },
-      pool: true,
-      maxConnections: 1,
-      maxMessages: 40,
-      socketTimeout: 30000,
-      connectionTimeout: 30000,
-      tls: {
-        rejectUnauthorized: true,
-        minVersion: 'TLSv1.2',
-      },
-    });
-    poolMap.set(key, transporter);
-  }
-
-  return poolMap.get(key);
-}
-
-/* ==========================================================================
-2. RECIPIENT DATA & SPINTAX ENGINE (FULL TEMPLATE PRESERVED)
-   ========================================================================== */
-function isValidEmailAddress(email) {
-  return /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
+  const key = `native_${cleanEmail}_${cleanPass}`;  for (const [existingKey, existingTransporter] of poolMap.entries()) { if (existingKey !== key) { try { existingTransporter.close(); } catch { // Ignore } poolMap.delete(existingKey); } }  if (!poolMap.has(key)) { const transporter = nodemailer.createTransport({ host: 'smtp.gmail.com', port: 465, secure: true, name: senderDomain, auth: { user: cleanEmail, pass: cleanPass, }, pool: true, maxConnections: 2, maxMessages: 80, socketTimeout: 30000, connectionTimeout: 30000, tls: { rejectUnauthorized: true, minVersion: 'TLSv1.2', }, }); poolMap.set(key, transporter); }  return poolMap.get(key); }  /* ========================================================================== 2. RECIPIENT DATA & SPINTAX ENGINE (FULL TEMPLATE PRESERVED) ========================================================================== */ function isValidEmailAddress(email) { return /^[A-Za-z0-9.!#$\%&'*+/=?^_`{\vert{}}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
     String(email || '').trim()
   );
 }
@@ -295,7 +252,7 @@ app.post('/api/verify', async (req, res) => {
 });
 
 /* ==========================================================================
-4. STREAMING ROUTE (FULL TEMPLATE SENT ONE BY ONE WITH SAFE PACING)
+4. STREAMING ROUTE (FULL TEMPLATE SENT ONE BY ONE WITH FAST PACING)
    ========================================================================== */
 app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -420,7 +377,7 @@ app.post('/api/send-stream', async (req, res) => {
       }
 
       if (i + 1 < recipients.length && !globalSession.stopRequested && !res.closed) {
-        await delay(randomInt(2500, 4500));
+        await delay(randomInt(250, 550));
       }
     }
   } finally {
@@ -449,8 +406,4 @@ app.use((req, res) => {
 
 if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
   app.listen(PORT, () => {
-    console.log(`Mailer server running on port ${PORT}`);
-  });
-}
-
-export default app;
+    console.log(
