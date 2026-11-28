@@ -12,7 +12,7 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const SITE_PASSWORD = process.env.SITE_PASSWORD || 'Y##';
+const SITE_PASSWORD = String(process.env.SITE_PASSWORD || '').trim();
 
 const globalSession = { stopRequested: false };
 const poolMap = new Map();
@@ -26,18 +26,18 @@ const generateUniqueRef = () =>
   crypto.randomBytes(3).toString('hex').toUpperCase();
 
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ limit: '2mb', extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 /* ==========================================================================
-   1. CLEAN DIRECT GMAIL TRANSPORTER (NO PROXY, PROPER POOL REUSE)
+1. DIRECT GMAIL SMTP TRANSPORTER
    ========================================================================== */
 function closeAllPools() {
   for (const [key, transporter] of poolMap.entries()) {
     try {
       transporter.close();
-    } catch (e) {
+    } catch {
       // Ignore close errors
     }
     poolMap.delete(key);
@@ -56,7 +56,7 @@ function getNativeTransporter(email, appPassword) {
     if (existingKey !== key) {
       try {
         existingTransporter.close();
-      } catch (e) {
+      } catch {
         // Ignore
       }
       poolMap.delete(existingKey);
@@ -75,7 +75,7 @@ function getNativeTransporter(email, appPassword) {
       },
       pool: true,
       maxConnections: 2,
-      maxMessages: 80,
+      maxMessages: 60,
       socketTimeout: 30000,
       connectionTimeout: 30000,
       tls: {
@@ -90,7 +90,7 @@ function getNativeTransporter(email, appPassword) {
 }
 
 /* ==========================================================================
-   2. RECIPIENT DATA, VARIATION & SPINTAX ENGINE
+2. RECIPIENT DATA, VARIATION & SPINTAX ENGINE
    ========================================================================== */
 function isValidEmailAddress(email) {
   return /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
@@ -197,8 +197,9 @@ function extractTemplateDeck(rawTemplate) {
 
     const looksLikeVariationList =
       lines.length >= 2 &&
-      lines.filter((l) => /^(hi|hello|hey|your|good|quick|just|checking|saw)\b/i.test(l))
-        .length >= Math.ceil(lines.length * 0.5);
+      lines.filter((l) =>
+        /^(hi|hello|hey|your|good|quick|just|checking|saw)\b/i.test(l)
+      ).length >= Math.ceil(lines.length * 0.5);
 
     if (looksLikeVariationList) {
       return shuffleArray(lines);
@@ -226,47 +227,78 @@ function personalizeContent(template, recipient, uniqueTag = '') {
   return content.trim();
 }
 
-function buildUniqueBody(personalizedBody, isHtml, uniqueTag) {
-  if (isHtml) {
-    return `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${personalizedBody}<div style="display:none;font-size:1px;color:#ffffff;line-height:1px;max-height:0px;max-width:0px;opacity:0;overflow:hidden;">${uniqueTag}-${Date.now()}</div></div>`;
-  }
-
-  const cleanText = personalizedBody.trim();
-  return `${cleanText}\n\nRef #${uniqueTag}`;
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-function stripHtmlTags(htmlString) {
-  return String(htmlString || '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p\s*>/gi, '\n\n')
-    .replace(/<\/div\s*>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+function buildPlainAndHtml(personalizedBody, isHtml, uniqueTag) {
+  const cleanText = String(personalizedBody || '').trim();
+  const textWithRef = uniqueTag ? `${cleanText}\n\nRef: ${uniqueTag}` : cleanText;
+
+  if (isHtml) {
+    const plainFallback = cleanText
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p\s*>/gi, '\n\n')
+      .replace(/<\/div\s*>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    const htmlBody = uniqueTag
+      ? `${cleanText}<p style="margin-top:16px;color:#555555;font-size:12px;">Ref: ${escapeHtml(uniqueTag)}</p>`
+      : cleanText;
+
+    return {
+      text: uniqueTag ? `${plainFallback}\n\nRef: ${uniqueTag}` : plainFallback,
+      html: `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${htmlBody}</div>`,
+    };
+  }
+
+  const safeHtmlParagraphs = textWithRef
+    .split(/\n{2,}/)
+    .map((block) => `<p style="margin:0 0 12px 0;">${escapeHtml(block).replace(/\n/g, '<br>')}</p>`)
+    .join('');
+
+  return {
+    text: textWithRef,
+    html: `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${safeHtmlParagraphs}</div>`,
+  };
 }
 
 function safeSseWrite(res, payload) {
   if (res.writableEnded || res.closed) return;
   try {
     res.write(payload);
-  } catch (e) {
+  } catch {
     // Ignore write error if client disconnected
   }
 }
 
 /* ==========================================================================
-   3. API ROUTES
+3. API ROUTES
    ========================================================================== */
 app.post('/api/auth', (req, res) => {
+  if (!SITE_PASSWORD) {
+    return res
+      .status(500)
+      .json({ success: false, message: 'SITE_PASSWORD is not configured on server' });
+  }
+
   const { password } = req.body || {};
-  if (password === SITE_PASSWORD || password === 'Y##') {
+  if (typeof password === 'string' && password === SITE_PASSWORD) {
     return res.json({ success: true, message: 'Authorized' });
   }
+
   return res.status(401).json({ success: false, message: 'Unauthorized Password' });
 });
 
@@ -279,23 +311,25 @@ app.post('/api/verify', async (req, res) => {
 
   const cleanPass = String(appPassword).replace(/\s+/g, '').trim();
   if (cleanPass.length !== 16) {
-    return res.status(400).json({ success: false, message: 'App Password must be 16 characters' });
+    return res
+      .status(400)
+      .json({ success: false, message: 'App Password must be 16 characters' });
   }
 
   try {
     const transporter = getNativeTransporter(email, appPassword);
     await transporter.verify();
     return res.json({ success: true, message: 'SMTP ready' });
-  } catch (error) {
+  } catch (err) {
     return res.status(401).json({
       success: false,
-      message: error.message || 'SMTP Auth Failed. Check 16-char App Password.',
+      message: err?.message || 'SMTP Auth Failed. Check 16-char App Password.',
     });
   }
 });
 
 /* ==========================================================================
-   4. STREAMING ROUTE (MANAGED SPEED + UNIQUE TEMPLATE PER EMAIL)
+4. STREAMING ROUTE (MANAGED SPEED + UNIQUE VARIATION PER EMAIL)
    ========================================================================== */
 app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -317,12 +351,14 @@ app.post('/api/send-stream', async (req, res) => {
 
   const cleanEmail = String(email).toLowerCase().trim();
   const cleanSenderName = String(senderName || '').replace(/["\r\n]/g, '').trim();
-  const senderDomain = cleanEmail.includes('@') ? cleanEmail.split('@')[1] : 'gmail.com';
+  const senderDomain = cleanEmail.includes('@')
+    ? cleanEmail.split('@')[1]
+    : 'gmail.com';
   globalSession.stopRequested = false;
 
   const keepAlivePing = setInterval(() => {
     safeSseWrite(res, ': keep-alive\n\n');
-  }, 3000);
+  }, 4000);
 
   const defaultSubject = '{Quick question|Site overview|Quick note|Checking in}';
   const defaultBody =
@@ -352,9 +388,9 @@ app.post('/api/send-stream', async (req, res) => {
         break;
       }
 
-      const blitzBatch = recipients.slice(i, i + BATCH_SIZE);
+      const currentBatch = recipients.slice(i, i + BATCH_SIZE);
 
-      const blitzTasks = blitzBatch.map(async (rawRecipient, idx) => {
+      const batchTasks = currentBatch.map(async (rawRecipient, idx) => {
         if (globalSession.stopRequested || res.closed) return;
 
         const recipient = parseRecipientData(rawRecipient);
@@ -385,7 +421,7 @@ app.post('/api/send-stream', async (req, res) => {
 
         try {
           if (idx > 0) {
-            await delay(idx * 350);
+            await delay(randomInt(450, 900));
           }
 
           const personalizedSubject = personalizeContent(
@@ -399,8 +435,11 @@ app.post('/api/send-stream', async (req, res) => {
             uniqueTag
           );
           const isHtml = /<[a-z][\s\S]*>/i.test(personalizedBody);
-          const finalBody = buildUniqueBody(personalizedBody, isHtml, uniqueTag);
-          const plainBody = isHtml ? stripHtmlTags(finalBody) : finalBody;
+          const { text, html: htmlContent } = buildPlainAndHtml(
+            personalizedBody,
+            isHtml,
+            uniqueTag
+          );
 
           const mailOptions = {
             from: cleanSenderName
@@ -411,15 +450,10 @@ app.post('/api/send-stream', async (req, res) => {
               : recipient.email,
             replyTo: cleanEmail,
             subject: personalizedSubject,
-            textEncoding: 'quoted-printable',
-            text: plainBody,
-            html: isHtml
-              ? finalBody
-              : `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${finalBody.replace(/\n/g, '<br>')}</div>`,
+            text,
+            html: htmlContent,
             headers: {
               'Message-ID': `<${Date.now()}.${uniqueTag}.${randomInt(1000, 9999)}@${senderDomain}>`,
-              'Precedence': 'bulk',
-              'List-Unsubscribe': `<mailto:${cleanEmail}?subject=unsubscribe>`,
             },
           };
 
@@ -440,17 +474,20 @@ app.post('/api/send-stream', async (req, res) => {
             `data: ${JSON.stringify({
               success: false,
               recipient: recipient.email,
-              error: err.message || 'SMTP send failed',
+              error: err?.message || 'SMTP send failed',
             })}\n\n`
           );
         }
       });
 
-      await Promise.allSettled(blitzTasks);
+      await Promise.allSettled(batchTasks);
 
-      if (i + BATCH_SIZE < recipients.length && !globalSession.stopRequested && !res.closed) {
-        const managedDelay = randomInt(1800, 3200);
-        await delay(managedDelay);
+      if (
+        i + BATCH_SIZE < recipients.length &&
+        !globalSession.stopRequested &&
+        !res.closed
+      ) {
+        await delay(randomInt(2000, 3800));
       }
     }
   } finally {
@@ -469,7 +506,6 @@ app.post('/api/stop', (req, res) => {
   res.json({ success: true, message: 'Stopped by User' });
 });
 
-// Safe fallback for SPA / Vercel routing
 app.use((req, res) => {
   const filePath = path.join(__dirname, 'public', 'index.html');
   if (fs.existsSync(filePath)) {
@@ -480,7 +516,7 @@ app.use((req, res) => {
 
 if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
   app.listen(PORT, () => {
-    console.log(`🚀 Mailer server running on port ${PORT}`);
+    console.log(`Mailer server running on port ${PORT}`);
   });
 }
 
