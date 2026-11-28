@@ -74,8 +74,8 @@ function getNativeTransporter(email, appPassword) {
         pass: cleanPass,
       },
       pool: true,
-      maxConnections: 2,
-      maxMessages: 60,
+      maxConnections: 1,
+      maxMessages: 40,
       socketTimeout: 30000,
       connectionTimeout: 30000,
       tls: {
@@ -90,7 +90,7 @@ function getNativeTransporter(email, appPassword) {
 }
 
 /* ==========================================================================
-2. RECIPIENT DATA, VARIATION & SPINTAX ENGINE
+2. RECIPIENT DATA & SPINTAX ENGINE (FULL TEMPLATE PRESERVED)
    ========================================================================== */
 function isValidEmailAddress(email) {
   return /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
@@ -162,7 +162,7 @@ function parseSpintax(text) {
   const regex = /\{([^{}]+)\}/;
   let iterations = 0;
 
-  while (regex.test(spun) && iterations < 50) {
+  while (regex.test(spun) && iterations < 80) {
     spun = spun.replace(regex, (_, choices) => {
       if (!choices.includes('|')) return choices.trim();
       const options = choices.split('|');
@@ -172,41 +172,8 @@ function parseSpintax(text) {
     iterations++;
   }
 
-  return spun.replace(/[{}]/g, '').replace(/[ \t]{2,}/g, ' ').trim();
-}
-
-function shuffleArray(array) {
-  const arr = [...array];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = randomInt(0, i);
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-function extractTemplateDeck(rawTemplate) {
-  if (!rawTemplate) return [''];
-  const cleanRaw = String(rawTemplate).trim();
-  const isHtml = /<[a-z][\s\S]*>/i.test(cleanRaw);
-
-  if (!isHtml) {
-    const lines = cleanRaw
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-
-    const looksLikeVariationList =
-      lines.length >= 2 &&
-      lines.filter((l) =>
-        /^(hi|hello|hey|your|good|quick|just|checking|saw)\b/i.test(l)
-      ).length >= Math.ceil(lines.length * 0.5);
-
-    if (looksLikeVariationList) {
-      return shuffleArray(lines);
-    }
-  }
-
-  return [cleanRaw];
+  // Only strip stray braces when not part of HTML/CSS
+  return spun.replace(/[ \t]{2,}/g, ' ').trim();
 }
 
 function personalizeContent(template, recipient, uniqueTag = '') {
@@ -236,9 +203,8 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;');
 }
 
-function buildPlainAndHtml(personalizedBody, isHtml, uniqueTag) {
+function buildPlainAndHtml(personalizedBody, isHtml) {
   const cleanText = String(personalizedBody || '').trim();
-  const textWithRef = uniqueTag ? `${cleanText}\n\nRef: ${uniqueTag}` : cleanText;
 
   if (isHtml) {
     const plainFallback = cleanText
@@ -246,6 +212,7 @@ function buildPlainAndHtml(personalizedBody, isHtml, uniqueTag) {
       .replace(/<br\s*\/?>/gi, '\n')
       .replace(/<\/p\s*>/gi, '\n\n')
       .replace(/<\/div\s*>/gi, '\n')
+      .replace(/<\/li\s*>/gi, '\n')
       .replace(/<[^>]+>/g, '')
       .replace(/&nbsp;/gi, ' ')
       .replace(/&amp;/gi, '&')
@@ -254,24 +221,23 @@ function buildPlainAndHtml(personalizedBody, isHtml, uniqueTag) {
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 
-    const htmlBody = uniqueTag
-      ? `${cleanText}<p style="margin-top:16px;color:#555555;font-size:12px;">Ref: ${escapeHtml(uniqueTag)}</p>`
-      : cleanText;
-
     return {
-      text: uniqueTag ? `${plainFallback}\n\nRef: ${uniqueTag}` : plainFallback,
-      html: `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${htmlBody}</div>`,
+      text: plainFallback,
+      html: `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${cleanText}</div>`,
     };
   }
 
-  const safeHtmlParagraphs = textWithRef
+  const paragraphs = cleanText
     .split(/\n{2,}/)
-    .map((block) => `<p style="margin:0 0 12px 0;">${escapeHtml(block).replace(/\n/g, '<br>')}</p>`)
+    .map(
+      (block) =>
+        `<p style="margin:0 0 12px 0;">${escapeHtml(block).replace(/\n/g, '<br>')}</p>`
+    )
     .join('');
 
   return {
-    text: textWithRef,
-    html: `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${safeHtmlParagraphs}</div>`,
+    text: cleanText,
+    html: `<div dir="ltr" style="font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.55;">${paragraphs}</div>`,
   };
 }
 
@@ -329,7 +295,7 @@ app.post('/api/verify', async (req, res) => {
 });
 
 /* ==========================================================================
-4. STREAMING ROUTE (MANAGED SPEED + UNIQUE VARIATION PER EMAIL)
+4. STREAMING ROUTE (FULL TEMPLATE SENT ONE BY ONE WITH SAFE PACING)
    ========================================================================== */
 app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -337,7 +303,7 @@ app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
 
-  const { email, appPassword, senderName, subject, messageBody, recipients } =
+  const { email, appPassword, senderName, subject, messageBody, isHtml: isHtmlFlag, recipients } =
     req.body || {};
 
   if (!email || !appPassword || !Array.isArray(recipients) || recipients.length === 0) {
@@ -360,26 +326,21 @@ app.post('/api/send-stream', async (req, res) => {
     safeSseWrite(res, ': keep-alive\n\n');
   }, 4000);
 
-  const defaultSubject = '{Quick question|Site overview|Quick note|Checking in}';
+  const defaultSubject = '{Quick question|Checking in|Quick note}';
   const defaultBody =
-    '{Hi|Hello|Hey} {FirstName}, {I took a quick look at|I noticed something on} {Domain} {and wanted to share a quick note|that may be worth a quick check}.';
+    '{Hi|Hello} {FirstName},\n\n{I took a quick look at|I was checking out} {Domain} {and wanted to share a quick note|and had a quick question}.';
 
   const finalSubjectTemplate =
     subject && String(subject).trim() ? String(subject).trim() : defaultSubject;
   const rawBodyTemplate =
     messageBody && String(messageBody).trim()
-      ? String(messageBody).trim()
+      ? String(messageBody)
       : defaultBody;
 
-  let templateDeck = extractTemplateDeck(rawBodyTemplate);
-  let deckIndex = 0;
-  let lastUsedTemplate = '';
-
   const transporter = getNativeTransporter(email, appPassword);
-  const BATCH_SIZE = 2;
 
   try {
-    for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+    for (let i = 0; i < recipients.length; i++) {
       if (globalSession.stopRequested || res.closed) {
         safeSseWrite(
           res,
@@ -388,106 +349,78 @@ app.post('/api/send-stream', async (req, res) => {
         break;
       }
 
-      const currentBatch = recipients.slice(i, i + BATCH_SIZE);
+      const recipient = parseRecipientData(recipients[i]);
+      if (!recipient) {
+        safeSseWrite(
+          res,
+          `data: ${JSON.stringify({
+            success: false,
+            recipient: String(recipients[i] || ''),
+            error: 'Invalid email address',
+          })}\n\n`
+        );
+        continue;
+      }
 
-      const batchTasks = currentBatch.map(async (rawRecipient, idx) => {
-        if (globalSession.stopRequested || res.closed) return;
+      const uniqueTag = generateUniqueRef();
 
-        const recipient = parseRecipientData(rawRecipient);
-        if (!recipient) {
-          safeSseWrite(
-            res,
-            `data: ${JSON.stringify({
-              success: false,
-              recipient: String(rawRecipient || ''),
-              error: 'Invalid email address',
-            })}\n\n`
-          );
-          return;
-        }
+      try {
+        const personalizedSubject = personalizeContent(
+          finalSubjectTemplate,
+          recipient,
+          uniqueTag
+        );
+        const personalizedBody = personalizeContent(
+          rawBodyTemplate,
+          recipient,
+          uniqueTag
+        );
+        const useHtml = Boolean(isHtmlFlag) || /<[a-z][\s\S]*>/i.test(personalizedBody);
+        const { text, html: htmlContent } = buildPlainAndHtml(
+          personalizedBody,
+          useHtml
+        );
 
-        if (deckIndex >= templateDeck.length) {
-          templateDeck = shuffleArray(templateDeck);
-          deckIndex = 0;
-        }
+        const mailOptions = {
+          from: cleanSenderName
+            ? `"${cleanSenderName}" <${cleanEmail}>`
+            : cleanEmail,
+          to: recipient.name
+            ? `"${recipient.name}" <${recipient.email}>`
+            : recipient.email,
+          replyTo: cleanEmail,
+          subject: personalizedSubject,
+          text,
+          html: htmlContent,
+          headers: {
+            'Message-ID': `<${Date.now()}.${uniqueTag}.${randomInt(1000, 9999)}@${senderDomain}>`,
+          },
+        };
 
-        let selectedTemplate = templateDeck[deckIndex++];
-        if (templateDeck.length > 1 && selectedTemplate === lastUsedTemplate) {
-          selectedTemplate = templateDeck[deckIndex % templateDeck.length];
-        }
-        lastUsedTemplate = selectedTemplate;
+        await transporter.sendMail(mailOptions);
 
-        const uniqueTag = generateUniqueRef();
+        safeSseWrite(
+          res,
+          `data: ${JSON.stringify({
+            success: true,
+            recipient: recipient.email,
+            name: recipient.name,
+            ref: uniqueTag,
+          })}\n\n`
+        );
+      } catch (err) {
+        safeSseWrite(
+          res,
+          `data: ${JSON.stringify({
+            success: false,
+            recipient: recipient.email,
+            error: err?.message || 'SMTP send failed',
+          })}\n\n`
+        );
+      }
 
-        try {
-          if (idx > 0) {
-            await delay(randomInt(450, 900));
-          }
-
-          const personalizedSubject = personalizeContent(
-            finalSubjectTemplate,
-            recipient,
-            uniqueTag
-          );
-          const personalizedBody = personalizeContent(
-            selectedTemplate,
-            recipient,
-            uniqueTag
-          );
-          const isHtml = /<[a-z][\s\S]*>/i.test(personalizedBody);
-          const { text, html: htmlContent } = buildPlainAndHtml(
-            personalizedBody,
-            isHtml,
-            uniqueTag
-          );
-
-          const mailOptions = {
-            from: cleanSenderName
-              ? `"${cleanSenderName}" <${cleanEmail}>`
-              : cleanEmail,
-            to: recipient.name
-              ? `"${recipient.name}" <${recipient.email}>`
-              : recipient.email,
-            replyTo: cleanEmail,
-            subject: personalizedSubject,
-            text,
-            html: htmlContent,
-            headers: {
-              'Message-ID': `<${Date.now()}.${uniqueTag}.${randomInt(1000, 9999)}@${senderDomain}>`,
-            },
-          };
-
-          await transporter.sendMail(mailOptions);
-
-          safeSseWrite(
-            res,
-            `data: ${JSON.stringify({
-              success: true,
-              recipient: recipient.email,
-              name: recipient.name,
-              ref: uniqueTag,
-            })}\n\n`
-          );
-        } catch (err) {
-          safeSseWrite(
-            res,
-            `data: ${JSON.stringify({
-              success: false,
-              recipient: recipient.email,
-              error: err?.message || 'SMTP send failed',
-            })}\n\n`
-          );
-        }
-      });
-
-      await Promise.allSettled(batchTasks);
-
-      if (
-        i + BATCH_SIZE < recipients.length &&
-        !globalSession.stopRequested &&
-        !res.closed
-      ) {
-        await delay(randomInt(2000, 3800));
+      if (i + 1 < recipients.length && !globalSession.stopRequested && !res.closed) {
+        await delay(randomInt(2500, 4500));
       }
     }
   } finally {
