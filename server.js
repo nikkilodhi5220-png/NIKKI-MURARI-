@@ -14,8 +14,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const SITE_PASSWORD = String(process.env.SITE_PASSWORD || '').trim();
 
-const globalSession = { stopRequested: false };
-const poolMap = new Map();
+let stopRequested = false;
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -28,29 +27,40 @@ const generateUniqueRef = () =>
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ limit: '2mb', extended: true }));
-app.use(express.static(path.join(__dirname, 'public')));
 
-/* ==========================================================================
-1. DIRECT GMAIL SMTP TRANSPORTER
-   ========================================================================== */
-function closeAllPools() {
-  for (const [key, transporter] of poolMap.entries()) {
-    try {
-      transporter.close();
-    } catch {
-      // Ignore close errors
-    }
-    poolMap.delete(key);
-  }
+const publicDir = path.join(__dirname, 'public');
+if (fs.existsSync(publicDir)) {
+  app.use(express.static(publicDir));
 }
 
-function getNativeTransporter(email, appPassword) {
+function createGmailTransporter(email, appPassword) {
   const cleanEmail = String(email || '').toLowerCase().trim();
   const cleanPass = String(appPassword || '').replace(/\s+/g, '').trim();
   const senderDomain = cleanEmail.includes('@')
     ? cleanEmail.split('@')[1]
     : 'gmail.com';
-  const key = `native_${cleanEmail}_${cleanPass}`;  for (const [existingKey, existingTransporter] of poolMap.entries()) { if (existingKey !== key) { try { existingTransporter.close(); } catch { // Ignore } poolMap.delete(existingKey); } }  if (!poolMap.has(key)) { const transporter = nodemailer.createTransport({ host: 'smtp.gmail.com', port: 465, secure: true, name: senderDomain, auth: { user: cleanEmail, pass: cleanPass, }, pool: true, maxConnections: 2, maxMessages: 80, socketTimeout: 30000, connectionTimeout: 30000, tls: { rejectUnauthorized: true, minVersion: 'TLSv1.2', }, }); poolMap.set(key, transporter); }  return poolMap.get(key); }  /* ========================================================================== 2. RECIPIENT DATA & SPINTAX ENGINE (FULL TEMPLATE PRESERVED) ========================================================================== */ function isValidEmailAddress(email) { return /^[A-Za-z0-9.!#$\%&'*+/=?^_`{\vert{}}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
+
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    name: senderDomain,
+    auth: {
+      user: cleanEmail,
+      pass: cleanPass,
+    },
+    pool: false,
+    socketTimeout: 25000,
+    connectionTimeout: 25000,
+    tls: {
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.2',
+    },
+  });
+}
+
+function isValidEmailAddress(email) {
+  return /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(
     String(email || '').trim()
   );
 }
@@ -129,7 +139,6 @@ function parseSpintax(text) {
     iterations++;
   }
 
-  // Only strip stray braces when not part of HTML/CSS
   return spun.replace(/[ \t]{2,}/g, ' ').trim();
 }
 
@@ -199,17 +208,18 @@ function buildPlainAndHtml(personalizedBody, isHtml) {
 }
 
 function safeSseWrite(res, payload) {
-  if (res.writableEnded || res.closed) return;
+  if (res.writableEnded || res.destroyed) return;
   try {
     res.write(payload);
   } catch {
-    // Ignore write error if client disconnected
+    // Ignore write errors on closed connection
   }
 }
 
-/* ==========================================================================
-3. API ROUTES
-   ========================================================================== */
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok' });
+});
+
 app.post('/api/auth', (req, res) => {
   if (!SITE_PASSWORD) {
     return res
@@ -239,8 +249,8 @@ app.post('/api/verify', async (req, res) => {
       .json({ success: false, message: 'App Password must be 16 characters' });
   }
 
+  const transporter = createGmailTransporter(email, appPassword);
   try {
-    const transporter = getNativeTransporter(email, appPassword);
     await transporter.verify();
     return res.json({ success: true, message: 'SMTP ready' });
   } catch (err) {
@@ -248,17 +258,25 @@ app.post('/api/verify', async (req, res) => {
       success: false,
       message: err?.message || 'SMTP Auth Failed. Check 16-char App Password.',
     });
+  } finally {
+    try {
+      transporter.close();
+    } catch {
+      // Ignore
+    }
   }
 });
 
-/* ==========================================================================
-4. STREAMING ROUTE (FULL TEMPLATE SENT ONE BY ONE WITH FAST PACING)
-   ========================================================================== */
 app.post('/api/send-stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
+
+  let clientDisconnected = false;
+  req.on('close', () => {
+    clientDisconnected = true;
+  });
 
   const { email, appPassword, senderName, subject, messageBody, isHtml: isHtmlFlag, recipients } =
     req.body || {};
@@ -277,10 +295,12 @@ app.post('/api/send-stream', async (req, res) => {
   const senderDomain = cleanEmail.includes('@')
     ? cleanEmail.split('@')[1]
     : 'gmail.com';
-  globalSession.stopRequested = false;
+  stopRequested = false;
 
   const keepAlivePing = setInterval(() => {
-    safeSseWrite(res, ': keep-alive\n\n');
+    if (!clientDisconnected) {
+      safeSseWrite(res, ': keep-alive\n\n');
+    }
   }, 4000);
 
   const defaultSubject = '{Quick question|Checking in|Quick note}';
@@ -294,11 +314,11 @@ app.post('/api/send-stream', async (req, res) => {
       ? String(messageBody)
       : defaultBody;
 
-  const transporter = getNativeTransporter(email, appPassword);
+  const transporter = createGmailTransporter(email, appPassword);
 
   try {
     for (let i = 0; i < recipients.length; i++) {
-      if (globalSession.stopRequested || res.closed) {
+      if (stopRequested || clientDisconnected || res.writableEnded) {
         safeSseWrite(
           res,
           `data: ${JSON.stringify({ success: false, error: 'Stopped by User' })}\n\n`
@@ -376,13 +396,17 @@ app.post('/api/send-stream', async (req, res) => {
         );
       }
 
-      if (i + 1 < recipients.length && !globalSession.stopRequested && !res.closed) {
+      if (i + 1 < recipients.length && !stopRequested && !clientDisconnected) {
         await delay(randomInt(250, 550));
       }
     }
   } finally {
     clearInterval(keepAlivePing);
-    closeAllPools();
+    try {
+      transporter.close();
+    } catch {
+      // Ignore
+    }
     safeSseWrite(res, 'data: [DONE]\n\n');
     if (!res.writableEnded) {
       res.end();
@@ -390,20 +414,30 @@ app.post('/api/send-stream', async (req, res) => {
   }
 });
 
-app.post('/api/stop', (req, res) => {
-  globalSession.stopRequested = true;
-  closeAllPools();
+app.post('/api/stop', (_req, res) => {
+  stopRequested = true;
   res.json({ success: true, message: 'Stopped by User' });
 });
 
-app.use((req, res) => {
-  const filePath = path.join(__dirname, 'public', 'index.html');
+app.use((_req, res) => {
+  const filePath = path.join(publicDir, 'index.html');
   if (fs.existsSync(filePath)) {
     return res.sendFile(filePath);
   }
   return res.status(200).send('OK');
 });
 
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled server error:', err);
+  if (!res.headersSent) {
+    res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+});
+
 if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
   app.listen(PORT, () => {
-    console.log(
+    console.log(`Mailer server running on port ${PORT}`);
+  });
+}
+
+export default app;
